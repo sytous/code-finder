@@ -6,10 +6,14 @@ Given a Digikala search or product URL, this tool:
 1. Collects product IDs from Digikala's public JSON API (api.digikala.com)
 2. Fetches each product's official gallery (not user-uploaded photos)
 3. Detects the special 480x480 code image (dark striped background, red letters)
-4. Saves the crop and, if --ocr is set, tries to read the 6-character code
+4. Saves the crop and, when a reader is selected, tries to read the code
 
 Codes are always 6 characters on two lines and start with "DK". The alphabet
-is A-Z, 0-9, and the symbols # % & + ?.
+is A-Z, 0-9, and the symbols # % & + ?. Pass --reader grok, openai, or gemini
+to read the crop with a vision model (API keys from the environment), or
+--reader tesseract / --ocr for the local engine. --benchmark scores a folder
+of labeled images. See code_readers.py for the request, the regex check, and
+the single retry.
 
 The public API often blocks datacenter IPs or clients without browser-like
 headers (HTTP 403 HTML, or a JSON {"status": 404}). This script sends
@@ -32,6 +36,15 @@ import numpy as np
 import requests
 from PIL import Image, ImageOps
 
+from code_readers import (
+    CODE_RE,
+    MissingApiKey,
+    ReadOutcome,
+    make_reader,
+    outcome_record,
+    score_read,
+)
+
 API_ORIGIN = "https://api.digikala.com"
 SITE_ORIGIN = "https://www.digikala.com"
 STATIC_BASE = "https://dkstatics-public.digikala.com/digikala-products/"
@@ -48,7 +61,6 @@ DEFAULT_HEADERS = {
     "Referer": f"{SITE_ORIGIN}/",
 }
 
-CODE_RE = re.compile(r"^DK[A-Z0-9#%&+?]{4}$")
 CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#%&+?"
 
 # Working thresholds from the manual scan (200x200 preview).
@@ -511,20 +523,29 @@ def ground_truth_from_name(path: Path) -> str | None:
     return None
 
 
-def run_test_samples(folder: Path, use_ocr: bool) -> int:
-    paths = sorted(
+def iter_sample_images(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        raise NotADirectoryError(folder)
+    return sorted(
         p for p in folder.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
     )
+
+
+def run_test_samples(folder: Path, reader: Any | None = None) -> int:
+    try:
+        paths = iter_sample_images(folder)
+    except NotADirectoryError:
+        print(f"Not a directory: {folder}", file=sys.stderr)
+        return 2
     if not paths:
         print(f"No images in {folder}", file=sys.stderr)
         return 1
 
     detected = 0
     labeled = 0
-    ocr_exact = 0
-    ocr_attempted = 0
+    exact = 0
     misses: list[str] = []
-    ocr_examples: list[str] = []
+    mismatches: list[str] = []
 
     for path in paths:
         image = Image.open(path).convert("RGB")
@@ -534,15 +555,27 @@ def run_test_samples(folder: Path, use_ocr: bool) -> int:
             detected += 1
         else:
             misses.append(f"{path.name} size={image.size} red={red_frac:.3f} dark={dark_frac:.3f}")
-        if use_ocr:
-            pred = try_ocr(image)
-            ocr_attempted += 1
-            if truth is not None:
-                labeled += 1
-                if pred == truth:
-                    ocr_exact += 1
-                elif len(ocr_examples) < 8:
-                    ocr_examples.append(f"  {truth!r} -> {pred!r}  ({path.name})")
+        if reader is not None and truth is not None:
+            try:
+                outcome = reader.read(image)
+            except Exception as exc:  # noqa: BLE001 — one image should not abort the sample run
+                outcome = ReadOutcome(
+                    code=None,
+                    raw=None,
+                    uncertain=False,
+                    error=str(exc),
+                    provider=getattr(reader, "provider", ""),
+                    model=getattr(reader, "model", ""),
+                    attempts=1,
+                )
+            labeled += 1
+            if score_read(truth, outcome) == "ok":
+                exact += 1
+            elif len(mismatches) < 8:
+                mismatches.append(
+                    f"  {truth!r} -> {outcome.code!r} raw={outcome.raw!r} "
+                    f"uncertain={outcome.uncertain} ({path.name})"
+                )
 
     print(f"Samples: {len(paths)}")
     print(f"Detector hits: {detected}/{len(paths)}")
@@ -550,18 +583,101 @@ def run_test_samples(folder: Path, use_ocr: bool) -> int:
         print("Detector misses:")
         for line in misses[:10]:
             print(" ", line)
-    if use_ocr:
-        print(f"OCR exact matches on labeled filenames: {ocr_exact}/{labeled or ocr_attempted}")
+    if reader is not None:
+        kind = "OCR" if reader.provider == "tesseract" else f"Reader {reader.provider}/{reader.model}"
+        print(f"{kind} exact matches on labeled filenames: {exact}/{labeled}")
         if labeled:
-            print(f"OCR accuracy: {ocr_exact / labeled:.1%}")
-        if ocr_examples:
-            print("Example OCR mismatches (first few):")
-            print("\n".join(ocr_examples))
-        print(
-            "Note: these code letters are striped and include # % & + ?. "
-            "Tesseract is a hint only; use the saved crops for a reliable read."
-        )
+            print(f"{kind} accuracy: {exact / labeled:.1%}")
+        if mismatches:
+            print("Example mismatches (first few):")
+            print("\n".join(mismatches))
+        if reader.provider == "tesseract":
+            print(
+                "Note: these code letters are striped and include # % & + ?. "
+                "Tesseract is a hint only; use the saved crops or a vision reader."
+            )
     return 0
+
+
+def run_benchmark(folder: Path, reader: Any) -> int:
+    """Score ``reader`` on images named ``CODE_dkp-ID.ext``.
+
+    Accuracy is exact matches divided by labeled images. Uncertain reads and
+    request errors count as not correct. Unlabeled filenames are listed and
+    left out of the denominator. This does not change detection.
+    """
+    try:
+        paths = iter_sample_images(folder)
+    except NotADirectoryError:
+        print(f"Not a directory: {folder}", file=sys.stderr)
+        return 2
+    if not paths:
+        print(f"No images in {folder}", file=sys.stderr)
+        return 2
+
+    print(f"Benchmark: {len(paths)} images, reader={reader.provider} model={reader.model}")
+    counts = {"ok": 0, "wrong": 0, "uncertain": 0, "error": 0, "unlabeled": 0}
+    detected = 0
+    for path in paths:
+        truth = ground_truth_from_name(path)
+        try:
+            image = Image.open(path).convert("RGB")
+        except OSError as exc:
+            counts["error" if truth is not None else "unlabeled"] += 1
+            print(f"ERROR     truth={truth or '-'} pred=- error=could not open image ({exc})  {path.name}")
+            continue
+        hit, _, _ = is_code_image(image)
+        detected += int(hit)
+        # Unlabeled files are not sent to the reader (no ground truth, and a
+        # vision call would spend quota on a row that cannot affect accuracy).
+        if truth is None:
+            counts["unlabeled"] += 1
+            print(f"UNLABELED truth=- pred=-  {path.name}")
+            continue
+        try:
+            outcome = reader.read(image)
+        except Exception as exc:  # noqa: BLE001 — one bad image should not abort the run
+            outcome = ReadOutcome(
+                code=None,
+                raw=None,
+                uncertain=False,
+                error=str(exc),
+                provider=getattr(reader, "provider", ""),
+                model=getattr(reader, "model", ""),
+                attempts=1,
+            )
+        status = score_read(truth, outcome)
+        counts[status] += 1
+        print(_format_benchmark_row(path.name, truth, outcome, status))
+
+    labeled = counts["ok"] + counts["wrong"] + counts["uncertain"] + counts["error"]
+    print(f"Detector hits: {detected}/{len(paths)} (not part of reader accuracy)")
+    print(f"Labeled: {labeled}")
+    print(f"Correct: {counts['ok']}")
+    print(f"Wrong: {counts['wrong']}")
+    print(f"Uncertain: {counts['uncertain']}")
+    print(f"Errors: {counts['error']}")
+    print(f"Unlabeled: {counts['unlabeled']}")
+    if labeled:
+        print(f"Accuracy: {counts['ok']}/{labeled} ({counts['ok'] / labeled:.1%})")
+    else:
+        print("Accuracy: n/a (no labeled images)")
+    return 0
+
+
+def _format_benchmark_row(name: str, truth: str | None, outcome: ReadOutcome, status: str) -> str:
+    truth_s = truth or "-"
+    pred = outcome.code or "-"
+    extra = ""
+    if status == "uncertain":
+        extra = f" raw={outcome.raw!r}"
+        if outcome.error:
+            extra += f" error={outcome.error}"
+    elif status == "error":
+        extra = f" error={outcome.error}"
+    elif status == "wrong":
+        extra = f" raw={outcome.raw!r}"
+    return f"{status.upper():<9} truth={truth_s} pred={pred}{extra}  {name}"
 
 
 # ---------------------------------------------------------------------------
@@ -591,8 +707,8 @@ def scan(
     url: str,
     max_products: int,
     out_dir: Path,
-    use_ocr: bool,
     *,
+    reader: Any | None = None,
     retries: int,
     delay: float,
 ) -> list[dict[str, Any]]:
@@ -600,6 +716,8 @@ def scan(
     crops_dir = out_dir / "crops"
     crops_dir.mkdir(exist_ok=True)
 
+    if reader is not None:
+        print(f"Reader: {reader.provider} model={reader.model}", file=sys.stderr)
     session = make_session()
     kind_spec = parse_input_url(url)
 
@@ -665,8 +783,20 @@ def scan(
             hit, red_frac, dark_frac = is_code_image(image)
             if not hit:
                 continue
-            ocr_text = try_ocr(image) if use_ocr else None
-            code = ocr_text if looks_like_code(ocr_text) else None
+            try:
+                outcome = reader.read(image) if reader is not None else None
+            except Exception as exc:  # noqa: BLE001 — keep the crop; one read must not abort the scan
+                outcome = ReadOutcome(
+                    code=None,
+                    raw=None,
+                    uncertain=False,
+                    error=str(exc),
+                    provider=getattr(reader, "provider", ""),
+                    model=getattr(reader, "model", ""),
+                    attempts=1,
+                )
+            fields = outcome_record(outcome)
+            code = fields["code"]
             crop_name = safe_filename(code or "UNREAD", product_id)
             crop_path = crops_dir / crop_name
             # Save a JPEG copy of the detected gallery image.
@@ -683,12 +813,11 @@ def scan(
                 "image_size": [image.size[0], image.size[1]],
                 "red_frac": round(red_frac, 4),
                 "dark_frac": round(dark_frac, 4),
-                "code": code,
-                "ocr_raw": ocr_text,
                 "crop": str(crop_path) if crop_path else None,
+                **fields,
             }
             found += 1
-            shown = code or (f"(unread, ocr={ocr_text!r})" if use_ocr else "(unread — see crop / image URL)")
+            shown = _format_found(code, outcome, reader is not None)
             print(f"FOUND  {shown}  dkp-{product_id}  {image_url}")
             if crop_path:
                 print(f"       crop: {crop_path}")
@@ -706,11 +835,15 @@ def scan(
 
     _write_outputs(out_dir, results)
     codes = [r["code"] for r in results if r.get("code")]
+    uncertain_n = sum(1 for r in results if r.get("uncertain"))
+    error_n = sum(1 for r in results if r.get("reader_error"))
     unread = sum(1 for r in results if r.get("image_url") and not r.get("code"))
     print(
         f"Done. Products scanned: {len(products_meta)}. "
         f"Code images found: {found}. "
-        f"Codes read by OCR: {len(codes)}. "
+        f"Codes read: {len(codes)}. "
+        f"Uncertain: {uncertain_n}. "
+        f"Reader errors: {error_n}. "
         f"Unread crops: {unread}.",
         file=sys.stderr,
     )
@@ -725,25 +858,58 @@ def _write_outputs(out_dir: Path, results: list[dict[str, Any]]) -> None:
     codes_path = out_dir / "codes.txt"
     codes = [r["code"] for r in results if r.get("code")]
     codes_path.write_text(" ".join(codes) + ("\n" if codes else ""), encoding="utf-8")
-    # Also a TSV that is useful when OCR is empty but a crop / URL exists.
+    # Confirmed codes only go to codes.txt. Invalid model text is kept here.
+    uncertain_path = out_dir / "uncertain.txt"
+    uncertain_lines = ["product_id\traw\treader\tmodel"]
+    for row in results:
+        if not row.get("uncertain"):
+            continue
+        uncertain_lines.append(
+            "\t".join(
+                [
+                    str(row.get("product_id") or ""),
+                    (row.get("ocr_raw") or "").replace("\t", " ").replace("\n", " "),
+                    row.get("reader") or "",
+                    row.get("model") or "",
+                ]
+            )
+        )
+    uncertain_path.write_text("\n".join(uncertain_lines) + "\n", encoding="utf-8")
+    # Also a TSV that is useful when the reader is empty but a crop / URL exists.
     tsv_path = out_dir / "results.tsv"
-    lines = ["product_id\tcode\tocr_raw\turl\timage_url\tcrop\ttitle"]
+    lines = ["product_id\tcode\tocr_raw\turl\timage_url\tcrop\ttitle\tuncertain\treader\tmodel\treader_error"]
     for row in results:
         lines.append(
             "\t".join(
                 [
                     str(row.get("product_id") or ""),
                     row.get("code") or "",
-                    (row.get("ocr_raw") or "").replace("\t", " "),
+                    (row.get("ocr_raw") or "").replace("\t", " ").replace("\n", " "),
                     row.get("url") or "",
                     row.get("image_url") or "",
                     row.get("crop") or "",
                     (row.get("title") or "").replace("\t", " "),
+                    "yes" if row.get("uncertain") else "",
+                    row.get("reader") or "",
+                    row.get("model") or "",
+                    (row.get("reader_error") or "").replace("\t", " ").replace("\n", " "),
                 ]
             )
         )
     tsv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"Wrote {json_path}, {tsv_path}, {codes_path}", file=sys.stderr)
+    print(f"Wrote {json_path}, {tsv_path}, {codes_path}, {uncertain_path}", file=sys.stderr)
+
+
+def _format_found(code: str | None, outcome: ReadOutcome | None, used_reader: bool) -> str:
+    if code:
+        return code
+    if outcome is not None and outcome.uncertain:
+        return f"(uncertain, raw={outcome.raw!r})"
+    if outcome is not None and outcome.error:
+        return f"(reader error: {outcome.error})"
+    if used_reader:
+        return "(unread)"
+    return "(unread — see crop / image URL)"
 
 
 # ---------------------------------------------------------------------------
@@ -760,9 +926,11 @@ examples:
     --url 'https://www.digikala.com/search/?categories[0]=9463&sort=7' \\
     --max-products 15 --out ./output
 
-  python digikala_code_finder.py --url 'https://www.digikala.com/product/dkp-22073990/' --ocr
+  python digikala_code_finder.py --url 'https://www.digikala.com/product/dkp-22073990/' --reader openai
 
-  python digikala_code_finder.py --test-samples ./samples --ocr
+  python digikala_code_finder.py --benchmark ./tests/fixtures --reader gemini
+
+  python digikala_code_finder.py --test-samples ./tests/fixtures
 """,
     )
     parser.add_argument(
@@ -778,18 +946,36 @@ examples:
     parser.add_argument(
         "--out",
         default="./output",
-        help="Output directory for crops, results.json, results.tsv, codes.txt.",
+        help="Output directory for crops, results.json, results.tsv, codes.txt, and uncertain.txt.",
+    )
+    parser.add_argument(
+        "--reader",
+        choices=["grok", "openai", "gemini", "tesseract"],
+        help="How to read a detected code image. grok / openai / gemini call a "
+        "vision model (keys: XAI_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY). "
+        "tesseract is the local engine.",
+    )
+    parser.add_argument(
+        "--model",
+        help="Override the vision model. Defaults: grok-4.7, gpt-6.2-astra, "
+        "gemini-3.8-flash. Or set XAI_MODEL, OPENAI_MODEL, GEMINI_MODEL.",
     )
     parser.add_argument(
         "--ocr",
         action="store_true",
-        help="Try Tesseract OCR on detected code images (often unreliable).",
+        help="Shortcut for --reader tesseract. Ignored when --reader is another provider.",
+    )
+    parser.add_argument(
+        "--benchmark",
+        metavar="DIR",
+        help="Score --reader on a folder of labeled images named CODE_dkp-ID.jpg "
+        "and print accuracy, then exit.",
     )
     parser.add_argument(
         "--test-samples",
         metavar="DIR",
-        help="Run detection (and optional OCR) on a folder of labeled images "
-        "named CODE_dkp-ID.jpg, then exit.",
+        help="Run detection (and the selected reader, if any) on a folder of "
+        "labeled images named CODE_dkp-ID.jpg, then exit.",
     )
     parser.add_argument(
         "--delay",
@@ -807,23 +993,63 @@ examples:
     return parser
 
 
+def selected_reader_name(args: argparse.Namespace) -> str | None:
+    if args.reader:
+        if args.ocr and args.reader != "tesseract":
+            print("warning: --ocr is ignored because --reader is set", file=sys.stderr)
+        return args.reader
+    if args.ocr:
+        return "tesseract"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.max_products < 1:
         print("--max-products must be >= 1", file=sys.stderr)
         return 2
+    if args.benchmark and (args.url or args.test_samples):
+        print("error: --benchmark cannot be combined with --url or --test-samples", file=sys.stderr)
+        return 2
+    if args.test_samples and args.url:
+        print("error: --test-samples cannot be combined with --url", file=sys.stderr)
+        return 2
+    reader_name = selected_reader_name(args)
+    if reader_name == "tesseract" and args.model:
+        print("warning: --model does not apply to the tesseract reader", file=sys.stderr)
+    if args.benchmark and not reader_name:
+        print(
+            "error: --benchmark requires --reader grok|openai|gemini|tesseract",
+            file=sys.stderr,
+        )
+        return 2
+    reader = None
+    if reader_name:
+        try:
+            reader = make_reader(reader_name, model=args.model)
+        except MissingApiKey as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if args.benchmark:
+        return run_benchmark(Path(args.benchmark), reader)
     if args.test_samples:
-        return run_test_samples(Path(args.test_samples), use_ocr=args.ocr)
+        return run_test_samples(Path(args.test_samples), reader)
     if not args.url:
         build_parser().print_help()
-        print("\nerror: --url is required unless you pass --test-samples", file=sys.stderr)
+        print(
+            "\nerror: --url is required unless you pass --benchmark or --test-samples",
+            file=sys.stderr,
+        )
         return 2
     try:
         scan(
             args.url,
             args.max_products,
             Path(args.out),
-            use_ocr=args.ocr,
+            reader=reader,
             retries=args.retries,
             delay=args.delay,
         )
