@@ -1,4 +1,11 @@
+# Detection, downloads, and the vision readers.
+# Grok, OpenAI, and Gemini are called with `requests` (no extra SDKs).
+# Keys are environment variables (XAI_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY),
+# not files in this repo.
 requests>=2.28.0
 Pillow>=9.0.0
 numpy>=1.24.0
+
+# Only --reader tesseract / --ocr imports this. The tesseract-ocr binary
+# is installed separately and is not required for the vision readers.
 pytesseract>=0.3.10
